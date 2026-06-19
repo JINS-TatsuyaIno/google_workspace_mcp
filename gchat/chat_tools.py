@@ -8,6 +8,7 @@ import base64
 import logging
 import asyncio
 import ssl
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 import httpx
@@ -369,6 +370,64 @@ async def send_message(
 
 
 @server.tool(
+    title="Mark Space Read",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+)
+@require_google_service("chat", "chat_readstate")
+@handle_http_errors("mark_space_read", service_type="chat")
+async def mark_space_read(
+    service,
+    user_google_email: str,
+    space_id: str,
+) -> str:
+    """
+    Marks a Google Chat space as read for the authenticated user by advancing
+    the space's read state to the current time.
+
+    Args:
+        space_id: The space resource name (e.g. "spaces/AAAA").
+
+    Returns:
+        str: Confirmation message with the read state resource and timestamp.
+    """
+    logger.info(
+        f"[mark_space_read] Email: '{user_google_email}', Space: '{space_id}'"
+    )
+
+    # Read state resource name format: users/{user}/spaces/{space}/spaceReadState
+    space_segment = space_id.split("/", 1)[1] if space_id.startswith("spaces/") else space_id
+    read_state_name = f"users/me/spaces/{space_segment}/spaceReadState"
+
+    # Advancing lastReadTime to "now" marks everything up to this point as read.
+    last_read_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    result = await asyncio.to_thread(
+        service.users()
+        .spaces()
+        .updateSpaceReadState(
+            name=read_state_name,
+            updateMask="lastReadTime",
+            body={"lastReadTime": last_read_time},
+        )
+        .execute
+    )
+
+    confirmed_time = result.get("lastReadTime", last_read_time)
+    logger.info(
+        f"Successfully marked space '{space_id}' as read for {user_google_email}"
+    )
+    return (
+        f"Space '{space_id}' marked as read for {user_google_email}. "
+        f"Read state advanced to {confirmed_time}."
+    )
+
+
+@server.tool(
     title="Search Messages",
     annotations=ToolAnnotations(
         readOnlyHint=True,
@@ -550,6 +609,143 @@ async def search_messages(
         )
         output.append(
             f"- [{create_time}] {sender} in '{space_name}': {text_content}{links_suffix}{att_suffix}"
+        )
+
+    return "\n".join(output)
+
+
+@server.tool(
+    title="Search Unread Messages",
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+)
+@require_multiple_services(
+    [
+        {"service_type": "chat", "scopes": "chat_read", "param_name": "chat_service"},
+        {
+            "service_type": "people",
+            "scopes": "contacts_read",
+            "param_name": "people_service",
+        },
+    ]
+)
+@handle_http_errors("search_unread_messages", is_read_only=True, service_type="chat")
+async def search_unread_messages(
+    chat_service,
+    people_service,
+    user_google_email: str,
+    query: Optional[str] = None,
+    page_size: int = 50,
+) -> str:
+    """
+    Searches across all Google Chat spaces for messages the calling user has
+    NOT read yet, using the Chat API's spaces.messages.search method with the
+    is_unread() filter function.
+
+    NOTE: spaces.messages.search is a Developer Preview endpoint and is NOT in
+    the public discovery document, so it can't be called via the googleapiclient
+    service object. We invoke the REST endpoint directly with httpx, reusing the
+    service's OAuth credentials.
+
+    Args:
+        query: Optional keywords to additionally filter unread messages by text.
+        page_size: Maximum number of unread messages to return (up to 100).
+
+    Returns:
+        str: A formatted list of unread messages, grouped by recency.
+    """
+    logger.info(
+        f"[search_unread_messages] Email={user_google_email}, Query='{query}'"
+    )
+
+    # Build the filter. is_unread() restricts to messages not yet read by the
+    # caller; bare keyword text (optionally quoted) ANDs a full-text match.
+    if query:
+        filter_str = f'"{query}" AND is_unread()'
+    else:
+        filter_str = "is_unread()"
+
+    # Extract the OAuth access token from the authorized service object and
+    # refresh it if needed so the direct REST call carries a valid bearer token.
+    creds = chat_service._http.credentials
+    if not getattr(creds, "token", None) or (
+        getattr(creds, "expired", False) and getattr(creds, "refresh_token", None)
+    ):
+        from google.auth.transport.requests import Request as _GoogleAuthRequest
+
+        await asyncio.to_thread(creds.refresh, _GoogleAuthRequest())
+    access_token = creds.token
+
+    # parent must be "spaces/-" to search across every accessible space.
+    async def _do_search():
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                "https://chat.googleapis.com/v1/spaces/-/messages:search",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json",
+                },
+                json={"filter": filter_str, "pageSize": page_size},
+            )
+            if resp.status_code >= 400:
+                raise HttpError(
+                    resp=type("R", (), {"status": resp.status_code, "reason": resp.reason_phrase})(),
+                    content=resp.content,
+                    uri=str(resp.url),
+                )
+            return resp.json()
+
+    response = await _do_search()
+    messages = response.get("messages", [])
+
+    if not messages:
+        scope = f" matching '{query}'" if query else ""
+        return f"No unread messages found{scope}."
+
+    # Resolve senders sequentially (httplib2 service objects aren't fan-out safe).
+    sender_lookup = {}
+    for msg in messages:
+        s = msg.get("sender", {})
+        key = s.get("name", "")
+        if key and key not in sender_lookup:
+            sender_lookup[key] = s
+    sender_map = {}
+    for key, sender_obj in sender_lookup.items():
+        sender_map[key] = await _resolve_sender(people_service, sender_obj)
+
+    output = [f"Found {len(messages)} unread message(s):"]
+    for msg in messages:
+        sender_obj = msg.get("sender", {})
+        sender_key = sender_obj.get("name", "")
+        sender = sender_map.get(sender_key) or await _resolve_sender(
+            people_service, sender_obj
+        )
+        create_time = msg.get("createTime", "Unknown Time")
+        text_content = msg.get("text", "No text content")
+
+        # Derive the space resource (e.g. "spaces/AAAA") from the message name
+        # since search results don't carry the space displayName.
+        msg_name = msg.get("name", "")
+        space_ref = (
+            "/".join(msg_name.split("/")[:2]) if "/" in msg_name else "Unknown Space"
+        )
+
+        if len(text_content) > 100:
+            text_content = text_content[:100] + "..."
+
+        rich_links = _extract_rich_links(msg)
+        links_suffix = "".join(f" [linked: {url}]" for url in rich_links)
+        attachments = msg.get("attachment", [])
+        att_suffix = "".join(
+            f" [attachment: {a.get('contentName', 'unnamed')} ({a.get('contentType', 'unknown type')})]"
+            for a in attachments
+        )
+        output.append(
+            f"- [{create_time}] {sender} in {space_ref}: {text_content}{links_suffix}{att_suffix}"
         )
 
     return "\n".join(output)
